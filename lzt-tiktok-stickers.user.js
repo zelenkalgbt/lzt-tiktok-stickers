@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Lolzteam TikTok Stickers
 // @namespace    https://lolz.team/
-// @version      1.0.1
+// @version      1.0.2
 // @description  TikTok sticker suggestions while typing in the TipTap editor (including /chatbox/)
 // @homepageURL  https://github.com/zelenkalgbt/lzt-tiktok-stickers
 // @updateURL    https://raw.githubusercontent.com/zelenkalgbt/lzt-tiktok-stickers/main/lzt-tiktok-stickers.user.js
@@ -74,7 +74,7 @@
 	const WORD_TRIGGER_REGEX = /(^|\s)([a-zA-Zа-яА-ЯёЁ]{2,})$/;
 	const COLON_TRIGGER_REGEX = /(^|\s)(:[^:@\ufffc\r\n]{2,}:?)$/;
 	const BLOCK_TAGS = new Set(['P', 'DIV', 'LI', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
-	const EDITOR_SELECTOR = '.ProseMirror[contenteditable="true"]';
+	const EDITOR_SELECTOR = '.ProseMirror[contenteditable="true"], .fr-element[contenteditable="true"]';
 	const STYLE_ID = 'lzt-tt-stickers-style';
 
 	const STYLES = `
@@ -435,6 +435,51 @@
 		return tiptap;
 	}
 
+	function isMatchingFroala(inst, rawEl) {
+		if (!inst || typeof inst.html?.insert !== 'function') return false;
+		if (inst.el || inst.$el?.[0]) return inst.el === rawEl || inst.$el?.[0] === rawEl;
+		return true;
+	}
+
+	function getFroalaEditor(editorEl) {
+		if (!editorEl?.classList?.contains('fr-element')) return null;
+
+		const rawEl = unwrapPageNode(editorEl);
+		const box = editorEl.closest?.('.fr-box');
+		const rawBox = unwrapPageNode(box);
+		const pageWin = getPageWindow();
+		const $ = pageWin?.jQuery || pageWin?.$;
+
+		const candidates = [rawEl, rawBox, rawBox?.previousElementSibling];
+		const textareas = box?.parentElement?.querySelectorAll?.('textarea');
+		if (textareas) {
+			for (let i = 0; i < textareas.length; i += 1) {
+				candidates.push(unwrapPageNode(textareas[i]));
+			}
+		}
+
+		for (const candidate of candidates) {
+			if (!candidate) continue;
+			const direct = candidate['data-froala.editor'];
+			if (isMatchingFroala(direct, rawEl)) return direct;
+			if (typeof $ === 'function') {
+				try {
+					const fromJq = $(candidate).data?.('froala.editor');
+					if (isMatchingFroala(fromJq, rawEl)) return fromJq;
+				} catch {
+				}
+			}
+		}
+
+		const instances = pageWin?.FroalaEditor?.INSTANCES;
+		if (Array.isArray(instances)) {
+			const found = instances.find((inst) => isMatchingFroala(inst, rawEl));
+			if (found) return found;
+		}
+
+		return null;
+	}
+
 	function dispatchPageEvent(target, type) {
 		const rawTarget = unwrapPageNode(target);
 		if (typeof rawTarget?.dispatchEvent !== 'function') return;
@@ -618,6 +663,8 @@
 			const tiptap = getTipTapEditor(editor);
 			return tiptap ? extractQueryFromTipTap(editor, tiptap) : null;
 		}
+		const froala = getFroalaEditor(editor);
+		if (froala && !froala.image) return null;
 		return extractQueryFromDom(editor);
 	}
 
@@ -636,7 +683,7 @@
 	}
 
 	function getVisibleSmiliePopup() {
-		const nodes = document.querySelectorAll('.smilieAc');
+		const nodes = document.querySelectorAll('.smilieAc, .fe-ac-smilie');
 		for (let i = 0; i < nodes.length; i += 1) {
 			if (isElementVisible(nodes[i])) return nodes[i];
 		}
@@ -646,10 +693,12 @@
 	function findFallbackSubmitButton(editor) {
 		const form = editor.closest('form');
 		if (form) {
-			const btn = form.querySelector('.lzt-fe-se-sendMessageButton, button[type="submit"], input[type="submit"]');
+			const btn = form.querySelector(
+				'.lzt-fe-se-sendMessageButton, button.primary[type="submit"], input.primary[type="submit"], button[type="submit"], input[type="submit"]',
+			);
 			if (btn && !btn.disabled) return btn;
 		}
-		const wrapper = editor.closest('.editor-box-wrapper, .chatbox-form, .chat-input');
+		const wrapper = editor.closest('.editor-box-wrapper, .fr-box, .chatbox-form, .chat-input');
 		const btn = wrapper?.parentElement?.querySelector('.lzt-fe-se-sendMessageButton');
 		return btn && !btn.disabled ? btn : null;
 	}
@@ -729,7 +778,7 @@
 			const popupRect = popup.getBoundingClientRect();
 			const smiliePopup = getVisibleSmiliePopup();
 
-			const wrapper = currentEditor.closest('.editor-box-wrapper') || currentEditor;
+			const wrapper = currentEditor.closest('.editor-box-wrapper, .fr-box') || currentEditor;
 			const wrapperRect = wrapper.getBoundingClientRect();
 			let anchorRect = wrapperRect;
 			let preferredLeft;
@@ -940,6 +989,74 @@
 			}
 		}
 
+		function submitFroala(editor, froala) {
+			const pageWin = getPageWindow();
+			const $ = pageWin?.jQuery || pageWin?.$;
+			const oel = froala.$oel?.[0] || unwrapPageNode(editor.closest('form')?.querySelector('textarea'));
+			const submitter = typeof $ === 'function' && oel ? $(oel).data?.('XenForo.EditorSimpleSubmitOnEnter') : null;
+
+			if (submitter && typeof submitter.submit === 'function') {
+				if (!submitter.isProcessing?.()) {
+					pageWin?.XenForo?.EditorHelpers?.blur?.(froala);
+					submitter.submit();
+				}
+				return;
+			}
+
+			pageWin?.XenForo?.EditorHelpers?.blur?.(froala);
+			const btn = findFallbackSubmitButton(editor);
+			if (btn) {
+				btn.click();
+				return;
+			}
+			const form = editor.closest('form');
+			if (form && typeof $ === 'function') {
+				$(unwrapPageNode(form)).trigger('submit');
+			}
+		}
+
+		function insertViaFroala(editor, froala, sticker) {
+			const imgHtml = `<img class="fr-fic fr-dii" src="${escapeHtmlAttr(sticker.src)}" style="height: ${CONFIG.STICKER_HEIGHT}px;">&nbsp;`;
+			const fresh = extractQueryFromEditor(editor);
+			const isColon = fresh ? fresh.isColon : state.isColon;
+
+			if (!isColon) {
+				froala.undo?.saveStep?.();
+				if (typeof froala.html.set === 'function') {
+					froala.html.set(imgHtml);
+				} else {
+					const allRange = document.createRange();
+					allRange.selectNodeContents(editor);
+					editor.focus();
+					const sel = document.getSelection();
+					if (sel) {
+						sel.removeAllRanges();
+						sel.addRange(allRange);
+						document.execCommand('delete', false);
+					}
+					froala.html.insert(imgHtml);
+				}
+				froala.undo?.saveStep?.();
+			} else {
+				let range = fresh?.range ?? state.range;
+				editor.focus();
+				if (range && editor.contains(range.startContainer) && editor.contains(range.endContainer)) {
+					const sel = document.getSelection();
+					if (sel) {
+						sel.removeAllRanges();
+						sel.addRange(range);
+						document.execCommand('delete', false);
+					}
+				}
+				froala.undo?.saveStep?.();
+				froala.html.insert(imgHtml);
+				froala.undo?.saveStep?.();
+			}
+
+			froala.events?.trigger?.('contentChanged');
+			if (CONFIG.AUTO_SUBMIT) submitFroala(editor, froala);
+		}
+
 		function insertViaDomFallback(editor, sticker) {
 			let range = null;
 			if (state.isColon) {
@@ -967,7 +1084,8 @@
 			if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
 				try {
 					const dt = new DataTransfer();
-					dt.setData('text/html', `<img src="${escapeHtmlAttr(sticker.src)}" style="height: ${CONFIG.STICKER_HEIGHT}px">`);
+					const imgClass = editor.classList?.contains('fr-element') ? ' class="fr-fic fr-dii"' : '';
+					dt.setData('text/html', `<img${imgClass} src="${escapeHtmlAttr(sticker.src)}" style="height: ${CONFIG.STICKER_HEIGHT}px">`);
 					const pasteEvent = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
 					editor.dispatchEvent(pasteEvent);
 					insertedViaPaste = pasteEvent.defaultPrevented || editor.querySelectorAll('img').length > imgsBefore;
@@ -1005,10 +1123,12 @@
 				resetAll();
 				return;
 			}
+			const froala = tiptap ? null : getFroalaEditor(editor);
 
 			beginInsert();
 			try {
 				if (tiptap) insertViaTipTap(editor, tiptap, sticker);
+				else if (froala) insertViaFroala(editor, froala, sticker);
 				else insertViaDomFallback(editor, sticker);
 			} finally {
 				endInsert();
