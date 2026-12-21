@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Lolzteam TikTok Stickers
 // @namespace    https://lolz.team/
-// @version      1.0.0
+// @version      1.0.1
 // @description  TikTok sticker suggestions while typing in the TipTap editor (including /chatbox/)
 // @homepageURL  https://github.com/zelenkalgbt/lzt-tiktok-stickers
 // @updateURL    https://raw.githubusercontent.com/zelenkalgbt/lzt-tiktok-stickers/main/lzt-tiktok-stickers.user.js
@@ -643,10 +643,6 @@
 		return null;
 	}
 
-	function hasActiveSmilieItem(smiliePopup) {
-		return Boolean(smiliePopup?.querySelector('.smilieAc-result.active'));
-	}
-
 	function findFallbackSubmitButton(editor) {
 		const form = editor.closest('form');
 		if (form) {
@@ -716,19 +712,8 @@
 			if (!popupEl) return;
 			const children = popupEl.children;
 			for (let i = 0; i < children.length; i += 1) {
-				const active = i === selectedIndex;
-				children[i].classList.toggle('active', active);
-				if (active) children[i].scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+				children[i].classList.toggle('active', i === selectedIndex);
 			}
-		}
-
-		function moveSelection(delta) {
-			const count = stickers.length;
-			if (!count) return;
-			selectedIndex = delta < 0
-				? selectedIndex <= 0 ? count - 1 : selectedIndex - 1
-				: selectedIndex === -1 ? 0 : (selectedIndex + 1) % count;
-			updateActive();
 		}
 
 		function position(editor, range) {
@@ -824,6 +809,10 @@
 					selectedIndex = idx;
 					updateActive();
 				});
+				item.addEventListener('mouseleave', () => {
+					selectedIndex = -1;
+					updateActive();
+				});
 				item.addEventListener('mousedown', (event) => {
 					event.preventDefault();
 					event.stopPropagation();
@@ -853,9 +842,6 @@
 			hide,
 			render,
 			position,
-			moveSelection,
-			getSelectedIndex: () => selectedIndex,
-			getStickerAt: (idx) => stickers[idx] || null,
 		};
 	}
 
@@ -925,9 +911,21 @@
 			return savedRange;
 		}
 
+		function resolveDeletePmRange(tiptap, fresh, savedRange, savedToken, isColon) {
+			if (!isColon) {
+				const doc = tiptap.state?.doc;
+				const docSize = doc?.content?.size;
+				if (typeof docSize !== 'number' || docSize <= 0) return null;
+				const range = doc.childCount === 1 && docSize >= 2 ? { from: 1, to: docSize - 1 } : { from: 0, to: docSize };
+				return range.to > range.from ? range : null;
+			}
+			return resolveValidPmRange(tiptap, fresh, savedRange, savedToken);
+		}
+
 		function insertViaTipTap(editor, tiptap, sticker) {
 			const fresh = extractQueryFromEditor(editor);
-			const pmRange = resolveValidPmRange(tiptap, fresh, state.pmRange, state.rawToken);
+			const isColon = fresh ? fresh.isColon : state.isColon;
+			const pmRange = resolveDeletePmRange(tiptap, fresh, state.pmRange, state.rawToken, isColon);
 
 			let chain = tiptap.chain().focus();
 			if (pmRange) chain = chain.deleteRange(toPageValue({ from: pmRange.from, to: pmRange.to }));
@@ -943,9 +941,15 @@
 		}
 
 		function insertViaDomFallback(editor, sticker) {
-			let range = state.range;
-			if (!range || !editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
-				range = extractQueryFromEditor(editor)?.range ?? null;
+			let range = null;
+			if (state.isColon) {
+				range = state.range;
+				if (!range || !editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
+					range = extractQueryFromEditor(editor)?.range ?? null;
+				}
+			} else {
+				range = document.createRange();
+				range.selectNodeContents(editor);
 			}
 
 			editor.focus();
@@ -1065,47 +1069,14 @@
 			if (state.isComposing || event.isComposing || !popup.isVisible()) return;
 			const activeEditor = findEditorFromNode(event.target) || findEditorFromNode(document.activeElement);
 			if (!activeEditor || activeEditor !== state.editor) return;
+			if (event.key !== 'Escape' && event.keyCode !== 27) return;
 
-			const { key, keyCode } = event;
-			const isLeft = key === 'ArrowLeft' || keyCode === 37;
-			const isRight = key === 'ArrowRight' || keyCode === 39;
-			const isTab = key === 'Tab' || keyCode === 9;
-			const isEnter = key === 'Enter' || keyCode === 13;
-			const isEscape = key === 'Escape' || keyCode === 27;
-
-			if (isEscape) {
-				event.preventDefault();
-				event.stopImmediatePropagation();
-				client.cancel();
-				state.dismissedToken = state.rawToken;
-				state.query = '';
-				popup.hide();
-				return;
-			}
-
-			if (hasActiveSmilieItem(getVisibleSmiliePopup()) && (isLeft || isRight || isTab || isEnter)) return;
-
-			const selectedIndex = popup.getSelectedIndex();
-			if (isLeft || isRight) {
-				if (selectedIndex === -1 && !state.isColon) return;
-				event.preventDefault();
-				event.stopImmediatePropagation();
-				popup.moveSelection(isLeft ? -1 : 1);
-				return;
-			}
-
-			if (isTab) {
-				event.preventDefault();
-				event.stopImmediatePropagation();
-				insertSticker(popup.getStickerAt(selectedIndex === -1 ? 0 : selectedIndex));
-				return;
-			}
-
-			if (isEnter && selectedIndex !== -1) {
-				event.preventDefault();
-				event.stopImmediatePropagation();
-				insertSticker(popup.getStickerAt(selectedIndex));
-			}
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			client.cancel();
+			state.dismissedToken = state.rawToken;
+			state.query = '';
+			popup.hide();
 		}
 
 		function reposition() {
