@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Lolzteam TikTok Stickers
 // @namespace    https://lolz.team/
-// @version      1.0.2
+// @version      1.0.3
 // @description  TikTok sticker suggestions while typing in the TipTap editor (including /chatbox/)
 // @homepageURL  https://github.com/zelenkalgbt/lzt-tiktok-stickers
 // @updateURL    https://raw.githubusercontent.com/zelenkalgbt/lzt-tiktok-stickers/main/lzt-tiktok-stickers.user.js
@@ -66,8 +66,7 @@
 		MAX_CACHED_QUERIES: 200,
 		POPUP_OFFSET_PX: 5,
 		VIEWPORT_PADDING_PX: 5,
-		SUBMIT_FALLBACK_DELAY_MS: 120,
-		AUTO_SUBMIT: true,
+		TALL_EDITOR_THRESHOLD_PX: 120,
 	});
 
 	const WORD_QUERY_REGEX = /^[a-zа-яё]{3,}$/;
@@ -82,7 +81,7 @@
 			position: fixed;
 			top: 0;
 			left: 0;
-			z-index: 10000;
+			z-index: 2147483647;
 			display: flex;
 			align-items: center;
 			gap: 6px;
@@ -480,21 +479,6 @@
 		return null;
 	}
 
-	function dispatchPageEvent(target, type) {
-		const rawTarget = unwrapPageNode(target);
-		if (typeof rawTarget?.dispatchEvent !== 'function') return;
-
-		const pageWin = getPageWindow();
-		const EventCtor = typeof pageWin?.Event === 'function' ? pageWin.Event : Event;
-		let ev;
-		try {
-			ev = new EventCtor(type);
-		} catch {
-			ev = new Event(type);
-		}
-		rawTarget.dispatchEvent(ev);
-	}
-
 	function isTipTapImageAllowed(tiptap) {
 		return Boolean(tiptap?.state?.schema?.nodes?.image);
 	}
@@ -690,28 +674,6 @@
 		return null;
 	}
 
-	function findFallbackSubmitButton(editor) {
-		const form = editor.closest('form');
-		if (form) {
-			const btn = form.querySelector(
-				'.lzt-fe-se-sendMessageButton, button.primary[type="submit"], input.primary[type="submit"], button[type="submit"], input[type="submit"]',
-			);
-			if (btn && !btn.disabled) return btn;
-		}
-		const wrapper = editor.closest('.editor-box-wrapper, .fr-box, .chatbox-form, .chat-input');
-		const btn = wrapper?.parentElement?.querySelector('.lzt-fe-se-sendMessageButton');
-		return btn && !btn.disabled ? btn : null;
-	}
-
-	function editorContainsSticker(editor, src) {
-		if (!editor?.isConnected) return false;
-		const imgs = editor.querySelectorAll('img');
-		for (let i = 0; i < imgs.length; i += 1) {
-			if (imgs[i].getAttribute('src') === src) return true;
-		}
-		return typeof editor.textContent === 'string' && editor.textContent.includes(src);
-	}
-
 	function createStickerPopup({ onSelect }) {
 		let popupEl = null;
 		let stickers = [];
@@ -719,6 +681,35 @@
 		let currentEditor = null;
 		let currentRange = null;
 		let rafId = null;
+		let shiftedSmilie = null;
+
+		function restoreSmiliePosition() {
+			if (!shiftedSmilie) return;
+			const { el, origTransform } = shiftedSmilie;
+			shiftedSmilie = null;
+			if (el?.style) el.style.transform = origTransform;
+		}
+
+		function getSmilieShiftTarget(smilieEl, editor) {
+			let cur = smilieEl;
+			while (cur?.parentElement && cur.parentElement !== document.body && cur.parentElement !== document.documentElement) {
+				const parent = cur.parentElement;
+				if (parent.contains?.(editor) || parent.classList?.contains('editor-box-wrapper') || parent.classList?.contains('fr-box')) {
+					break;
+				}
+				const pos = typeof getComputedStyle === 'function' ? getComputedStyle(parent).position : '';
+				if (pos === 'absolute' || pos === 'fixed') return parent;
+				cur = parent;
+			}
+			return smilieEl;
+		}
+
+		function shiftSmilieAbove(targetEl, targetRect, targetTop) {
+			const shiftY = Math.round(targetTop - targetRect.top);
+			const origTransform = targetEl.style.transform || '';
+			shiftedSmilie = { el: targetEl, origTransform };
+			targetEl.style.transform = origTransform ? `${origTransform} translateY(${shiftY}px)` : `translateY(${shiftY}px)`;
+		}
 
 		function cancelRaf() {
 			if (rafId === null) return;
@@ -745,8 +736,13 @@
 			return Boolean(popupEl && node && popupEl.contains(node));
 		}
 
+		function isInsideShiftedSmilie(node) {
+			return Boolean(shiftedSmilie?.el && node && shiftedSmilie.el.contains(node));
+		}
+
 		function hide() {
 			cancelRaf();
+			restoreSmiliePosition();
 			stickers = [];
 			selectedIndex = -1;
 			currentEditor = null;
@@ -770,6 +766,7 @@
 			if (range !== undefined) currentRange = range;
 			if (!isVisible() || !currentEditor?.isConnected) return;
 
+			restoreSmiliePosition();
 			const popup = ensureElement();
 			const vw = document.documentElement.clientWidth || window.innerWidth || 1024;
 			const vh = document.documentElement.clientHeight || window.innerHeight || 768;
@@ -780,24 +777,59 @@
 
 			const wrapper = currentEditor.closest('.editor-box-wrapper, .fr-box') || currentEditor;
 			const wrapperRect = wrapper.getBoundingClientRect();
+			const isTallEditor = wrapperRect.height > CONFIG.TALL_EDITOR_THRESHOLD_PX;
+			const rangeConnected =
+				currentRange &&
+				currentEditor.contains(currentRange.startContainer) &&
+				currentEditor.contains(currentRange.endContainer);
+			const rangeRect = rangeConnected ? currentRange.getBoundingClientRect?.() : null;
+			const hasRangeRect = Boolean(rangeRect && (rangeRect.width > 0 || rangeRect.height > 0));
+
 			let anchorRect = wrapperRect;
-			let preferredLeft;
+			let preferredLeft = hasRangeRect ? rangeRect.left : wrapperRect.left;
 			if (smiliePopup) {
-				const smilieRect = smiliePopup.getBoundingClientRect();
-				anchorRect = {
-					top: Math.min(wrapperRect.top, smilieRect.top),
-					bottom: Math.max(wrapperRect.bottom, smilieRect.bottom),
-					left: smilieRect.left,
-					right: smilieRect.right,
-				};
+				const shiftTarget = getSmilieShiftTarget(smiliePopup, currentEditor);
+				const smilieRect = shiftTarget.getBoundingClientRect();
+				if (isTallEditor) {
+					anchorRect = smilieRect;
+				} else {
+					const offset = CONFIG.POPUP_OFFSET_PX;
+					const pad = CONFIG.VIEWPORT_PADDING_PX;
+					const unionBottom = Math.max(wrapperRect.bottom, smilieRect.bottom);
+					const smilieIsBelow = smilieRect.bottom > wrapperRect.bottom;
+					const fitsBelow = unionBottom + offset + popupRect.height <= vh - pad;
+					const parent = wrapper.parentElement;
+					const parentRect = parent && parent !== document.body && parent !== document.documentElement
+						? parent.getBoundingClientRect?.()
+						: null;
+					const inputTop = parentRect &&
+						parentRect.height > 0 &&
+						parentRect.height <= 80 &&
+						parentRect.top <= wrapperRect.top &&
+						parentRect.bottom >= wrapperRect.bottom
+						? parentRect.top
+						: wrapperRect.top;
+					const targetSmilieTop = inputTop - smilieRect.height - offset;
+					if (smilieIsBelow && !fitsBelow && targetSmilieTop - popupRect.height - offset >= pad) {
+						shiftSmilieAbove(shiftTarget, smilieRect, targetSmilieTop);
+						anchorRect = {
+							top: targetSmilieTop,
+							bottom: wrapperRect.bottom,
+							left: smilieRect.left,
+							right: smilieRect.right,
+						};
+					} else {
+						anchorRect = {
+							top: Math.min(wrapperRect.top, smilieRect.top),
+							bottom: unionBottom,
+							left: smilieRect.left,
+							right: smilieRect.right,
+						};
+					}
+				}
 				preferredLeft = smilieRect.left;
-			} else {
-				const rangeConnected =
-					currentRange &&
-					currentEditor.contains(currentRange.startContainer) &&
-					currentEditor.contains(currentRange.endContainer);
-				const rangeRect = rangeConnected ? currentRange.getBoundingClientRect?.() : null;
-				preferredLeft = rangeRect && (rangeRect.width > 0 || rangeRect.height > 0) ? rangeRect.left : wrapperRect.left;
+			} else if (isTallEditor && hasRangeRect) {
+				anchorRect = rangeRect;
 			}
 
 			const coords = computePopupCoords(anchorRect, popupRect, vw, vh, preferredLeft);
@@ -888,6 +920,7 @@
 		return {
 			isVisible,
 			contains,
+			isInsideShiftedSmilie,
 			hide,
 			render,
 			position,
@@ -899,6 +932,7 @@
 
 		const client = createStickerClient();
 		let focusoutTimer = null;
+		let smilieClickGuardUntil = 0;
 		const state = {
 			editor: null,
 			range: null,
@@ -960,113 +994,47 @@
 			return savedRange;
 		}
 
-		function resolveDeletePmRange(tiptap, fresh, savedRange, savedToken, isColon) {
-			if (!isColon) {
-				const doc = tiptap.state?.doc;
-				const docSize = doc?.content?.size;
-				if (typeof docSize !== 'number' || docSize <= 0) return null;
-				const range = doc.childCount === 1 && docSize >= 2 ? { from: 1, to: docSize - 1 } : { from: 0, to: docSize };
-				return range.to > range.from ? range : null;
-			}
-			return resolveValidPmRange(tiptap, fresh, savedRange, savedToken);
-		}
-
 		function insertViaTipTap(editor, tiptap, sticker) {
 			const fresh = extractQueryFromEditor(editor);
-			const isColon = fresh ? fresh.isColon : state.isColon;
-			const pmRange = resolveDeletePmRange(tiptap, fresh, state.pmRange, state.rawToken, isColon);
+			const pmRange = resolveValidPmRange(tiptap, fresh, state.pmRange, state.rawToken);
 
 			let chain = tiptap.chain().focus();
 			if (pmRange) chain = chain.deleteRange(toPageValue({ from: pmRange.from, to: pmRange.to }));
 
-			const inserted = chain
+			chain
 				.insertContent(toPageValue({ type: 'image', attrs: { src: sticker.src, height: CONFIG.STICKER_HEIGHT } }))
 				.focus()
 				.run();
-
-			if (inserted && CONFIG.AUTO_SUBMIT) {
-				dispatchPageEvent(tiptap.view?.dom || editor, 'submit');
-			}
-		}
-
-		function submitFroala(editor, froala) {
-			const pageWin = getPageWindow();
-			const $ = pageWin?.jQuery || pageWin?.$;
-			const oel = froala.$oel?.[0] || unwrapPageNode(editor.closest('form')?.querySelector('textarea'));
-			const submitter = typeof $ === 'function' && oel ? $(oel).data?.('XenForo.EditorSimpleSubmitOnEnter') : null;
-
-			if (submitter && typeof submitter.submit === 'function') {
-				if (!submitter.isProcessing?.()) {
-					pageWin?.XenForo?.EditorHelpers?.blur?.(froala);
-					submitter.submit();
-				}
-				return;
-			}
-
-			pageWin?.XenForo?.EditorHelpers?.blur?.(froala);
-			const btn = findFallbackSubmitButton(editor);
-			if (btn) {
-				btn.click();
-				return;
-			}
-			const form = editor.closest('form');
-			if (form && typeof $ === 'function') {
-				$(unwrapPageNode(form)).trigger('submit');
-			}
 		}
 
 		function insertViaFroala(editor, froala, sticker) {
 			const imgHtml = `<img class="fr-fic fr-dii" src="${escapeHtmlAttr(sticker.src)}" style="height: ${CONFIG.STICKER_HEIGHT}px;">&nbsp;`;
 			const fresh = extractQueryFromEditor(editor);
-			const isColon = fresh ? fresh.isColon : state.isColon;
+			const range = fresh?.range ?? state.range;
 
-			if (!isColon) {
-				froala.undo?.saveStep?.();
-				if (typeof froala.html.set === 'function') {
-					froala.html.set(imgHtml);
-				} else {
-					const allRange = document.createRange();
-					allRange.selectNodeContents(editor);
-					editor.focus();
-					const sel = document.getSelection();
-					if (sel) {
-						sel.removeAllRanges();
-						sel.addRange(allRange);
-						document.execCommand('delete', false);
-					}
-					froala.html.insert(imgHtml);
+			editor.focus();
+			if (range && editor.contains(range.startContainer) && editor.contains(range.endContainer)) {
+				const sel = document.getSelection();
+				if (sel) {
+					sel.removeAllRanges();
+					sel.addRange(range);
+					document.execCommand('delete', false);
 				}
-				froala.undo?.saveStep?.();
-			} else {
-				let range = fresh?.range ?? state.range;
-				editor.focus();
-				if (range && editor.contains(range.startContainer) && editor.contains(range.endContainer)) {
-					const sel = document.getSelection();
-					if (sel) {
-						sel.removeAllRanges();
-						sel.addRange(range);
-						document.execCommand('delete', false);
-					}
-				}
-				froala.undo?.saveStep?.();
-				froala.html.insert(imgHtml);
-				froala.undo?.saveStep?.();
 			}
-
+			froala.undo?.saveStep?.();
+			froala.html.insert(imgHtml);
+			if (froala.popups?.isVisible?.('autoComplete.smilie')) {
+				froala.selection?.save?.();
+				froala.popups.hide?.('autoComplete.smilie');
+			}
+			froala.undo?.saveStep?.();
 			froala.events?.trigger?.('contentChanged');
-			if (CONFIG.AUTO_SUBMIT) submitFroala(editor, froala);
 		}
 
 		function insertViaDomFallback(editor, sticker) {
-			let range = null;
-			if (state.isColon) {
-				range = state.range;
-				if (!range || !editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
-					range = extractQueryFromEditor(editor)?.range ?? null;
-				}
-			} else {
-				range = document.createRange();
-				range.selectNodeContents(editor);
+			let range = state.range;
+			if (!range || !editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
+				range = extractQueryFromEditor(editor)?.range ?? null;
 			}
 
 			editor.focus();
@@ -1097,16 +1065,6 @@
 			if (!insertedViaPaste) {
 				document.execCommand('insertText', false, `[IMG]${sticker.src}[/IMG]`);
 			}
-
-			if (!CONFIG.AUTO_SUBMIT) return;
-			setTimeout(() => {
-				if (!editor.isConnected) return;
-				dispatchPageEvent(editor, 'submit');
-				setTimeout(() => {
-					if (!editor.isConnected || !editorContainsSticker(editor, sticker.src)) return;
-					findFallbackSubmitButton(editor)?.click();
-				}, CONFIG.SUBMIT_FALLBACK_DELAY_MS);
-			}, 0);
 		}
 
 		function insertSticker(sticker) {
@@ -1222,7 +1180,17 @@
 			if (event.key === 'Escape' || event.keyCode === 27) return;
 			syncWithEditor(event.target);
 		});
+		document.addEventListener(
+			'mousedown',
+			(event) => {
+				if (popup.isInsideShiftedSmilie(event.target)) {
+					smilieClickGuardUntil = Date.now() + 300;
+				}
+			},
+			true,
+		);
 		document.addEventListener('selectionchange', () => {
+			if (Date.now() < smilieClickGuardUntil) return;
 			const sel = document.getSelection();
 			if (!sel?.anchorNode) return;
 
@@ -1236,7 +1204,12 @@
 			const activeEditor = findEditorFromNode(active);
 			const focusMovedAway =
 				(activeEditor && activeEditor !== editor) ||
-				(!activeEditor && active && active !== document.body && active !== document.documentElement && !popup.contains(active));
+				(!activeEditor &&
+					active &&
+					active !== document.body &&
+					active !== document.documentElement &&
+					!popup.contains(active) &&
+					!popup.isInsideShiftedSmilie(active));
 			if (focusMovedAway) {
 				if (state.editor && !state.isInserting) resetAll();
 				return;
@@ -1251,16 +1224,18 @@
 		});
 		document.addEventListener('focusout', (event) => {
 			if (!state.editor || state.isInserting) return;
+			if (Date.now() < smilieClickGuardUntil) return;
 			const blurredEditor = state.editor;
 			const related = event.relatedTarget;
-			if (related && (popup.contains(related) || blurredEditor.contains(related))) return;
+			if (related && (popup.contains(related) || popup.isInsideShiftedSmilie(related) || blurredEditor.contains(related))) return;
 
 			clearFocusoutTimer();
 			focusoutTimer = setTimeout(() => {
 				focusoutTimer = null;
 				if (state.isInserting || state.editor !== blurredEditor) return;
+				if (Date.now() < smilieClickGuardUntil) return;
 				const active = document.activeElement;
-				if (active && (blurredEditor.contains(active) || popup.contains(active))) return;
+				if (active && (blurredEditor.contains(active) || popup.contains(active) || popup.isInsideShiftedSmilie(active))) return;
 				state.isComposing = false;
 				resetAll();
 			}, 0);
